@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">SimpleRemoteHost</string>
+    <string name="accessibility_service_description">Executes remote cursor, tap, drag, scroll, and Back gestures from paired local Wi-Fi controllers without reading screen content.</string>
+    <string name="notification_channel_name">Remote Host Server</string>
+    <string name="notification_channel_desc">Shows when the local Wi-Fi remote host server is active with a quick Stop Server control.</string>
+    <string name="notification_title">SimpleRemoteHost Running</string>
+    <string name="notification_stop_action">Stop Server</string>
+</resources>

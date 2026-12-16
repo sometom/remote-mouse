@@ -1,0 +1,6 @@
+{
+  "name": "SimpleRemoteHost",
+  "description": "Lightweight local-only Wi-Fi remote host turning your phone into an HTTPS/WSS browser-controlled trackpad and media remote.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
