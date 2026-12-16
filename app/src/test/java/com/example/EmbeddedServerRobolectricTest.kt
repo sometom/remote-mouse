@@ -58,6 +58,7 @@ class EmbeddedServerRobolectricTest {
 
         val fullFp = TlsCertificateManager.computeSha256Fingerprint(cert.encoded)
         val material = TlsMaterial(
+            sslContext = serverCtx,
             serverSocketFactory = serverCtx.serverSocketFactory,
             sha256ShortFingerprint = fullFp.split(":").take(8).joinToString(":"),
             sha256FullFingerprint = fullFp,
@@ -173,10 +174,15 @@ class EmbeddedServerRobolectricTest {
         port: Int,
         rawRequest: String
     ): Pair<String, Map<String, String>> {
+        val reqWithClose = if (rawRequest.contains("Connection:", ignoreCase = true)) {
+            rawRequest
+        } else {
+            rawRequest.replaceFirst("\r\n\r\n", "\r\nConnection: close\r\n\r\n")
+        }
         ctx.socketFactory.createSocket(ip, port).use { sock ->
             sock.soTimeout = 5000
             val out = sock.getOutputStream()
-            out.write(rawRequest.toByteArray(StandardCharsets.UTF_8))
+            out.write(reqWithClose.toByteArray(StandardCharsets.UTF_8))
             out.flush()
 
             val inp = BufferedInputStream(sock.getInputStream())

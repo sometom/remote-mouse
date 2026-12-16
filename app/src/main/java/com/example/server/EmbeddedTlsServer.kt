@@ -1,32 +1,28 @@
 package com.example.server
 
-import android.util.Base64
 import com.example.security.ControllerSession
 import com.example.security.PinCheckResult
 import com.example.security.SecurityManager
 import com.example.security.TlsMaterial
 import com.example.service.SystemActionDispatcher
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.EOFException
-import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
-import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
-import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLSocket
 
 class EmbeddedTlsServer(
     private val wifiIp: String,
@@ -35,218 +31,237 @@ class EmbeddedTlsServer(
     private val securityManager: SecurityManager,
     private val dispatcher: SystemActionDispatcher
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val openSockets = ConcurrentHashMap.newKeySet<Socket>()
+    companion object {
+        private const val WS_MAGIC_GUID = "258EAFA5-E914-47D9-95AB-C5AB0DC85B11"
+        private const val MAX_HEADER_BYTES = 16 * 1024
+        private const val MAX_BODY_BYTES = 16 * 1024
+        private const val MAX_WS_PAYLOAD_BYTES = 64 * 1024
+        private const val HTTP_READ_TIMEOUT_MS = 15_000
+    }
+
+    private val running = AtomicBoolean(false)
+    private var serverSocket: SSLServerSocket? = null
+    private var acceptThread: Thread? = null
+    private val workerPool: ExecutorService = Executors.newCachedThreadPool()
+    private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
     private val sessionSockets = ConcurrentHashMap<String, MutableSet<Socket>>()
 
-    @Volatile
-    private var serverSocket: SSLServerSocket? = null
-
-    @Volatile
-    private var running = false
-
     fun start() {
-        if (running) return
-        val ss = (tlsMaterial.serverSocketFactory.createServerSocket() as SSLServerSocket).apply {
-            reuseAddress = true
-            bind(InetSocketAddress(InetAddress.getByName(wifiIp), port), 50)
+        if (!running.compareAndSet(false, true)) return
+
+        val bindAddr = InetAddress.getByName(wifiIp)
+        val ss = tlsMaterial.serverSocketFactory.createServerSocket(port, 32, bindAddr) as SSLServerSocket
+        ss.reuseAddress = true
+        val supported = ss.supportedProtocols
+        val preferred = listOf("TLSv1.3", "TLSv1.2").filter { it in supported }
+        if (preferred.isNotEmpty()) {
+            ss.enabledProtocols = preferred.toTypedArray()
         }
         serverSocket = ss
-        running = true
 
-        scope.launch {
-            while (running) {
+        val thread = Thread({
+            while (running.get()) {
                 val client = try {
                     ss.accept()
                 } catch (_: Exception) {
                     break
                 }
-                openSockets.add(client)
-                scope.launch {
-                    try {
-                        client.soTimeout = 30_000
-                        handleClient(client)
-                    } catch (e: Exception) {
-                        if (running) e.printStackTrace()
-                    } finally {
-                        openSockets.remove(client)
-                        try {
-                            client.close()
-                        } catch (_: Exception) {
-                        }
-                    }
+                activeSockets.add(client)
+                workerPool.execute {
+                    handleConnection(client)
                 }
             }
-        }
+        }, "SimpleRemoteHost-Accept")
+        thread.isDaemon = true
+        acceptThread = thread
+        thread.start()
     }
 
     fun stop() {
-        running = false
-        try {
-            serverSocket?.close()
-        } catch (_: Exception) {
-        }
+        if (!running.compareAndSet(true, false)) return
+        runCatching { serverSocket?.close() }
         serverSocket = null
-        val sockets = openSockets.toList()
-        openSockets.clear()
         sessionSockets.clear()
-        for (s in sockets) {
-            try {
-                s.close()
-            } catch (_: Exception) {
-            }
+        for (sock in activeSockets.toList()) {
+            runCatching { sock.close() }
         }
-        scope.cancel()
+        activeSockets.clear()
+        workerPool.shutdownNow()
     }
 
     fun closeConnectionsForSession(sessionId: String) {
         val sockets = sessionSockets.remove(sessionId)?.toList() ?: return
-        for (s in sockets) {
-            try {
-                s.close()
-            } catch (_: Exception) {
-            }
+        for (sock in sockets) {
+            runCatching { sock.close() }
         }
     }
 
-    private suspend fun handleClient(socket: Socket) {
-        val input = BufferedInputStream(socket.getInputStream(), 8192)
-        val output = socket.getOutputStream()
-        val remoteIp = (socket.remoteSocketAddress as? InetSocketAddress)?.address?.hostAddress ?: "unknown"
+    private fun handleConnection(socket: Socket) {
+        var sessionIdForWs: String? = null
+        try {
+            socket.soTimeout = HTTP_READ_TIMEOUT_MS
+            (socket as? SSLSocket)?.startHandshake()
+            val inp = BufferedInputStream(socket.getInputStream())
+            val out = socket.getOutputStream()
 
-        val req = readHttpRequest(input) ?: return
-        val host = req.headers["host"]
-        val origin = req.headers["origin"]
-        val isPostOrUpgrade = req.method == "POST" || req.headers["upgrade"].equals("websocket", ignoreCase = true)
+            val request = readHttpRequest(inp) ?: return
+            val remoteIp = socket.inetAddress?.hostAddress ?: "unknown"
+            val hostHeader = request.headers["host"]
+            val originHeader = request.headers["origin"]
+            val isWsUpgrade = request.headers["upgrade"]?.equals("websocket", ignoreCase = true) == true
+            val isPostOrWs = request.method == "POST" || isWsUpgrade
 
-        if (!securityManager.isSameOriginRequest(host, origin, wifiIp, port, requireOrigin = isPostOrUpgrade)) {
-            writeHttpResponse(
-                output,
-                403,
-                "Forbidden",
-                "application/json",
-                """{"ok":false,"error":"origin_mismatch"}"""
-            )
-            return
-        }
-
-        val session = securityManager.findSessionByCookieHeader(req.headers["cookie"])
-
-        if (req.path == "/ws" && req.headers["upgrade"].equals("websocket", ignoreCase = true)) {
-            if (session == null) {
-                writeHttpResponse(output, 401, "Unauthorized", "text/plain", "Unauthorized")
-                return
-            }
-            val wsKey = req.headers["sec-websocket-key"]
-            if (wsKey.isNullOrBlank()) {
-                writeHttpResponse(output, 400, "Bad Request", "text/plain", "Missing Sec-WebSocket-Key")
-                return
-            }
-            handleWebSocketSession(socket, input, output, wsKey, session)
-            return
-        }
-
-        when {
-            req.method == "GET" && req.path == "/" -> {
-                val html = WebRemoteHtml.render(
-                    authenticated = session != null,
-                    controllerLabel = session?.browserName ?: ""
+            if (!securityManager.isSameOriginRequest(
+                    hostHeader = hostHeader,
+                    originHeader = originHeader,
+                    expectedIp = wifiIp,
+                    port = port,
+                    requireOrigin = isPostOrWs
                 )
-                writeHttpResponse(
-                    output,
-                    200,
-                    "OK",
-                    "text/html; charset=utf-8",
-                    html,
-                    extraHeaders = listOf(
+            ) {
+                writeJsonResponse(out, 403, "Forbidden", """{"ok":false,"error":"origin_mismatch"}""")
+                return
+            }
+
+            if (request.method == "GET" && request.path == "/ws" && isWsUpgrade) {
+                val session = securityManager.findSessionByCookieHeader(request.headers["cookie"])
+                if (session == null) {
+                    writeJsonResponse(out, 401, "Unauthorized", """{"ok":false,"error":"unauthorized"}""")
+                    return
+                }
+                val wsKey = request.headers["sec-websocket-key"]?.trim()
+                if (wsKey.isNullOrEmpty()) {
+                    writeJsonResponse(out, 400, "Bad Request", """{"ok":false,"error":"missing_ws_key"}""")
+                    return
+                }
+
+                val accept = computeWsAccept(wsKey)
+                val handshakeResp = buildString {
+                    append("HTTP/1.1 101 Switching Protocols\r\n")
+                    append("Upgrade: websocket\r\n")
+                    append("Connection: Upgrade\r\n")
+                    append("Sec-WebSocket-Accept: ").append(accept).append("\r\n\r\n")
+                }
+                out.write(handshakeResp.toByteArray(StandardCharsets.US_ASCII))
+                out.flush()
+
+                socket.soTimeout = 0
+                sessionIdForWs = session.id
+                sessionSockets.computeIfAbsent(session.id) { ConcurrentHashMap.newKeySet() }.add(socket)
+                runWebSocketLoop(socket, inp, out, session)
+                return
+            }
+
+            when {
+                request.method == "GET" && request.path == "/" -> {
+                    val session = securityManager.findSessionByCookieHeader(request.headers["cookie"])
+                    val html = WebRemoteHtml.render(
+                        authenticated = session != null,
+                        controllerLabel = session?.browserName ?: ""
+                    )
+                    val extraHeaders = listOf(
                         "Cache-Control: no-store",
                         "X-Content-Type-Options: nosniff",
                         "Content-Security-Policy: default-src 'self' 'unsafe-inline'; connect-src 'self' wss://$wifiIp:$port https://$wifiIp:$port"
                     )
-                )
-            }
+                    writeResponse(out, 200, "OK", "text/html; charset=utf-8", html.toByteArray(StandardCharsets.UTF_8), extraHeaders)
+                }
 
-            req.method == "GET" && req.path == "/api/status" -> {
-                if (session == null) {
-                    writeHttpResponse(output, 401, "Unauthorized", "application/json", """{"ok":false}""")
-                } else {
-                    val body = JSONObject()
-                        .put("ok", true)
-                        .put("controller", session.browserName)
-                        .toString()
-                    writeHttpResponse(output, 200, "OK", "application/json", body)
+                request.method == "GET" && request.path == "/api/status" -> {
+                    val session = securityManager.findSessionByCookieHeader(request.headers["cookie"])
+                    if (session == null) {
+                        writeJsonResponse(out, 401, "Unauthorized", """{"ok":false}""")
+                    } else {
+                        val body = JSONObject()
+                            .put("ok", true)
+                            .put("controller", session.browserName)
+                            .toString()
+                        writeJsonResponse(out, 200, "OK", body)
+                    }
+                }
+
+                request.method == "POST" && request.path == "/api/pair" -> {
+                    handlePair(request, remoteIp, out)
+                }
+
+                request.method == "POST" && request.path == "/api/input" -> {
+                    val session = securityManager.findSessionByCookieHeader(request.headers["cookie"])
+                    if (session == null) {
+                        writeJsonResponse(out, 401, "Unauthorized", """{"ok":false,"error":"unauthorized"}""")
+                        return
+                    }
+                    val json = runCatching { JSONObject(request.bodyText) }.getOrNull()
+                    if (json == null) {
+                        writeJsonResponse(out, 400, "Bad Request", """{"ok":false,"error":"bad_json"}""")
+                        return
+                    }
+                    when (processCommand(session, json)) {
+                        CommandOutcome.OK -> writeJsonResponse(out, 200, "OK", """{"ok":true}""")
+                        CommandOutcome.BUSY -> writeJsonResponse(out, 423, "Locked", """{"ok":false,"error":"busy"}""")
+                        CommandOutcome.BAD -> writeJsonResponse(out, 400, "Bad Request", """{"ok":false,"error":"invalid_cmd"}""")
+                    }
+                }
+
+                request.method == "POST" && request.path == "/api/logout" -> {
+                    val session = securityManager.findSessionByCookieHeader(request.headers["cookie"])
+                    if (session != null) {
+                        securityManager.revokeSessionById(session.id)
+                        closeConnectionsForSession(session.id)
+                    }
+                    writeJsonResponse(
+                        out,
+                        200,
+                        "OK",
+                        """{"ok":true}""",
+                        listOf("Set-Cookie: ${securityManager.buildClearCookieHeader()}")
+                    )
+                }
+
+                else -> {
+                    writeJsonResponse(out, 404, "Not Found", """{"ok":false,"error":"not_found"}""")
                 }
             }
-
-            req.method == "POST" && req.path == "/api/pair" -> {
-                handlePairRequest(req, remoteIp, output)
+        } catch (_: Exception) {
+            // Connection aborted or malformed
+        } finally {
+            if (sessionIdForWs != null) {
+                sessionSockets[sessionIdForWs]?.remove(socket)
             }
-
-            req.method == "POST" && req.path == "/api/input" -> {
-                if (session == null) {
-                    writeHttpResponse(output, 401, "Unauthorized", "application/json", """{"ok":false,"error":"unauthorized"}""")
-                    return
-                }
-                val json = runCatching { JSONObject(req.body) }.getOrNull()
-                if (json == null) {
-                    writeHttpResponse(output, 400, "Bad Request", "application/json", """{"ok":false,"error":"bad_json"}""")
-                    return
-                }
-                val result = processCommand(session, json)
-                when (result) {
-                    CommandOutcome.OK -> writeHttpResponse(output, 200, "OK", "application/json", """{"ok":true}""")
-                    CommandOutcome.BUSY -> writeHttpResponse(output, 423, "Locked", "application/json", """{"ok":false,"error":"busy"}""")
-                    CommandOutcome.BAD -> writeHttpResponse(output, 400, "Bad Request", "application/json", """{"ok":false,"error":"invalid_cmd"}""")
-                }
-            }
-
-            req.method == "POST" && req.path == "/api/logout" -> {
-                if (session != null) {
-                    securityManager.revokeSessionById(session.id)
-                }
-                writeHttpResponse(
-                    output,
-                    200,
-                    "OK",
-                    "application/json",
-                    """{"ok":true}""",
-                    extraHeaders = listOf("Set-Cookie: ${securityManager.buildClearCookieHeader()}")
-                )
-            }
-
-            else -> {
-                writeHttpResponse(output, 404, "Not Found", "text/plain", "Not Found")
-            }
+            activeSockets.remove(socket)
+            runCatching { socket.close() }
         }
     }
 
-    private suspend fun handlePairRequest(req: HttpRequest, remoteIp: String, output: OutputStream) {
-        val json = runCatching { JSONObject(req.body) }.getOrNull()
+    private fun handlePair(request: HttpRequest, remoteIp: String, out: OutputStream) {
+        val json = runCatching { JSONObject(request.bodyText) }.getOrNull()
         val pin = json?.optString("pin", "") ?: ""
+        val userAgent = request.headers["user-agent"] ?: "Unknown Browser"
+
         when (val check = securityManager.verifyPin(pin)) {
             is PinCheckResult.LockedOut -> {
-                val body = JSONObject()
+                val resp = JSONObject()
                     .put("ok", false)
                     .put("error", "locked")
                     .put("retryAfter", check.retryAfterSeconds)
                     .toString()
-                writeHttpResponse(output, 429, "Too Many Requests", "application/json", body)
+                writeJsonResponse(out, 429, "Too Many Requests", resp)
             }
 
             is PinCheckResult.Invalid -> {
-                val body = JSONObject()
+                val resp = JSONObject()
                     .put("ok", false)
                     .put("error", "invalid_pin")
                     .put("remaining", check.remainingAttempts)
                     .toString()
-                writeHttpResponse(output, 401, "Unauthorized", "application/json", body)
+                writeJsonResponse(out, 401, "Unauthorized", resp)
             }
 
             is PinCheckResult.Valid -> {
-                val ua = req.headers["user-agent"] ?: "Unknown Browser"
-                val pending = securityManager.createPendingPairing(remoteIp, ua)
-                val approved = withTimeoutOrNull(60_000L) {
-                    pending.decision.await()
+                val pending = securityManager.createPendingPairing(remoteIp, userAgent)
+                val approved = runBlocking {
+                    withTimeoutOrNull(60_000L) {
+                        pending.decision.await()
+                    }
                 }
                 if (approved == null) {
                     securityManager.cancelPendingPairing(pending.requestId)
@@ -257,125 +272,253 @@ class EmbeddedTlsServer(
                         it.ip == remoteIp && it.userAgent == pending.userAgent
                     }
                     if (active != null) {
-                        val body = JSONObject()
+                        val resp = JSONObject()
                             .put("ok", true)
                             .put("controller", active.browserName)
                             .toString()
-                        writeHttpResponse(
-                            output,
+                        writeJsonResponse(
+                            out,
                             200,
                             "OK",
-                            "application/json",
-                            body,
-                            extraHeaders = listOf("Set-Cookie: ${securityManager.buildSessionCookieHeader(active.token)}")
+                            resp,
+                            listOf("Set-Cookie: ${securityManager.buildSessionCookieHeader(active.token)}")
                         )
                     } else {
-                        writeHttpResponse(output, 403, "Forbidden", "application/json", """{"ok":false,"error":"revoked"}""")
+                        writeJsonResponse(out, 403, "Forbidden", """{"ok":false,"error":"revoked"}""")
                     }
                 } else {
-                    writeHttpResponse(output, 403, "Forbidden", "application/json", """{"ok":false,"error":"denied"}""")
+                    writeJsonResponse(out, 403, "Forbidden", """{"ok":false,"error":"denied"}""")
                 }
             }
         }
     }
 
-    private fun handleWebSocketSession(
+    private fun runWebSocketLoop(
         socket: Socket,
-        input: InputStream,
-        output: OutputStream,
-        wsKey: String,
+        inp: BufferedInputStream,
+        out: OutputStream,
         session: ControllerSession
     ) {
-        val acceptRaw = (wsKey.trim() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(StandardCharsets.US_ASCII)
-        val acceptHash = MessageDigest.getInstance("SHA-1").digest(acceptRaw)
-        val acceptB64 = Base64.encodeToString(acceptHash, Base64.NO_WRAP)
+        val dis = DataInputStream(inp)
+        val writeLock = Any()
 
-        val handshake = buildString {
-            append("HTTP/1.1 101 Switching Protocols\r\n")
-            append("Upgrade: websocket\r\n")
-            append("Connection: Upgrade\r\n")
-            append("Sec-WebSocket-Accept: ").append(acceptB64).append("\r\n\r\n")
-        }
-        output.write(handshake.toByteArray(StandardCharsets.US_ASCII))
-        output.flush()
+        while (running.get() && !socket.isClosed) {
+            val b0 = try {
+                dis.readUnsignedByte()
+            } catch (_: EOFException) {
+                break
+            }
+            val b1 = try {
+                dis.readUnsignedByte()
+            } catch (_: EOFException) {
+                break
+            }
 
-        // Longer read timeout for idle WebSocket connection
-        socket.soTimeout = 0
-        val set = sessionSockets.computeIfAbsent(session.id) { ConcurrentHashMap.newKeySet() }
-        set.add(socket)
-        val dis = DataInputStream(input)
+            if (securityManager.getActiveSessions().none { it.id == session.id }) {
+                sendWsFrame(out, writeLock, 0x8, byteArrayOf(0x03, 0xF0.toByte()))
+                break
+            }
 
-        try {
-            while (running) {
-                // Check whether session is still active before processing next frame
-                if (securityManager.getActiveSessions().none { it.id == session.id }) {
-                    sendWsFrame(output, 0x8, byteArrayOf(0x03, 0xF0.toByte())) // 1008 Policy Violation
+            val opcode = b0 and 0x0F
+            val masked = (b1 and 0x80) != 0
+            if (!masked) {
+                // RFC 6455 requires client-to-server frames to be masked
+                sendWsFrame(out, writeLock, 0x8, byteArrayOf(0x03, 0xEA.toByte()))
+                break
+            }
+
+            var len = b1 and 0x7F
+            if (len == 126) {
+                len = dis.readUnsignedShort()
+            } else if (len == 127) {
+                val len64 = dis.readLong()
+                if (len64 < 0 || len64 > MAX_WS_PAYLOAD_BYTES) {
+                    sendWsFrame(out, writeLock, 0x8, byteArrayOf(0x03, 0xF1.toByte()))
                     break
                 }
+                len = len64.toInt()
+            }
+            if (len > MAX_WS_PAYLOAD_BYTES) {
+                sendWsFrame(out, writeLock, 0x8, byteArrayOf(0x03, 0xF1.toByte()))
+                break
+            }
 
-                val b0: Int
-                val b1: Int
-                try {
-                    b0 = dis.readUnsignedByte()
-                    b1 = dis.readUnsignedByte()
-                } catch (_: EOFException) {
+            val maskKey = ByteArray(4)
+            dis.readFully(maskKey)
+            val payload = ByteArray(len)
+            dis.readFully(payload)
+            for (i in 0 until len) {
+                payload[i] = (payload[i].toInt() xor maskKey[i % 4].toInt()).toByte()
+            }
+
+            when (opcode) {
+                0x8 -> { // Close
+                    val closePayload = if (payload.size >= 2) payload.copyOfRange(0, 2) else ByteArray(0)
+                    sendWsFrame(out, writeLock, 0x8, closePayload)
                     break
                 }
-
-                val opcode = b0 and 0x0F
-                val masked = (b1 and 0x80) != 0
-                var payloadLen = (b1 and 0x7F).toLong()
-                if (payloadLen == 126L) {
-                    payloadLen = dis.readUnsignedShort().toLong()
-                } else if (payloadLen == 127L) {
-                    payloadLen = dis.readLong()
+                0x9 -> { // Ping -> Pong
+                    sendWsFrame(out, writeLock, 0xA, payload)
                 }
-
-                if (payloadLen < 0 || payloadLen > 65_536L) {
-                    sendWsFrame(output, 0x8, byteArrayOf(0x03, 0xF1.toByte())) // 1009 Too Big
-                    break
+                0xA -> { // Pong -> ignore
                 }
-
-                val maskKey = if (masked) ByteArray(4).also { dis.readFully(it) } else null
-                val payload = ByteArray(payloadLen.toInt())
-                if (payload.isNotEmpty()) {
-                    dis.readFully(payload)
-                }
-                if (maskKey != null) {
-                    for (i in payload.indices) {
-                        payload[i] = (payload[i].toInt() xor maskKey[i % 4].toInt()).toByte()
-                    }
-                }
-
-                when (opcode) {
-                    0x8 -> { // Close
-                        sendWsFrame(output, 0x8, ByteArray(0))
-                        break
-                    }
-                    0x9 -> { // Ping -> Pong
-                        sendWsFrame(output, 0xA, payload)
-                    }
-                    0xA -> { // Pong
-                    }
-                    0x1 -> { // Text frame
-                        if (securityManager.getActiveSessions().none { it.id == session.id }) {
-                            sendWsFrame(output, 0x8, byteArrayOf(0x03, 0xF0.toByte()))
-                            break
-                        }
-                        val text = String(payload, StandardCharsets.UTF_8)
-                        val json = runCatching { JSONObject(text) }.getOrNull() ?: continue
-                        val outcome = processCommand(session, json)
-                        if (outcome == CommandOutcome.BUSY) {
-                            sendWsFrame(output, 0x1, """{"type":"busy"}""".toByteArray(StandardCharsets.UTF_8))
-                        } else if (outcome == CommandOutcome.OK) {
-                            sendWsFrame(output, 0x1, """{"type":"ack"}""".toByteArray(StandardCharsets.UTF_8))
-                        }
+                0x1 -> { // Text
+                    val text = String(payload, StandardCharsets.UTF_8)
+                    val json = runCatching { JSONObject(text) }.getOrNull() ?: continue
+                    when (processCommand(session, json)) {
+                        CommandOutcome.OK -> sendWsFrame(out, writeLock, 0x1, """{"type":"ack"}""".toByteArray(StandardCharsets.UTF_8))
+                        CommandOutcome.BUSY -> sendWsFrame(out, writeLock, 0x1, """{"type":"busy"}""".toByteArray(StandardCharsets.UTF_8))
+                        CommandOutcome.BAD -> {}
                     }
                 }
             }
-        } finally {
-            set.remove(socket)
         }
+    }
+
+    private fun sendWsFrame(out: OutputStream, writeLock: Any, opcode: Int, payload: ByteArray) {
+        synchronized(writeLock) {
+            out.write(0x80 or (opcode and 0x0F))
+            val len = payload.size
+            when {
+                len < 126 -> out.write(len)
+                len < 65536 -> {
+                    out.write(126)
+                    out.write((len ushr 8) and 0xFF)
+                    out.write(len and 0xFF)
+                }
+                else -> {
+                    out.write(127)
+                    for (shift in 56 downTo 0 step 8) {
+                        out.write(((len.toLong() ushr shift) and 0xFFL).toInt())
+                    }
+                }
+            }
+            if (payload.isNotEmpty()) {
+                out.write(payload)
+            }
+            out.flush()
+        }
+    }
+
+    private data class HttpRequest(
+        val method: String,
+        val path: String,
+        val headers: Map<String, String>,
+        val bodyText: String
+    )
+
+    private fun readHttpRequest(inp: BufferedInputStream): HttpRequest? {
+        val headerBuf = ByteArrayOutputStream()
+        var matched = 0
+        while (headerBuf.size() < MAX_HEADER_BYTES) {
+            val b = inp.read()
+            if (b < 0) return null
+            headerBuf.write(b)
+            matched = when {
+                b == '\r'.code && (matched == 0 || matched == 2) -> matched + 1
+                b == '\n'.code && (matched == 1 || matched == 3) -> matched + 1
+                b == '\r'.code -> 1
+                else -> 0
+            }
+            if (matched == 4) break
+        }
+        if (matched != 4) return null
+
+        val rawHeaders = String(headerBuf.toByteArray(), StandardCharsets.US_ASCII)
+        val lines = rawHeaders.split("\r\n")
+        val requestLine = lines.firstOrNull() ?: return null
+        val parts = requestLine.split(" ")
+        if (parts.size < 2) return null
+        val method = parts[0].uppercase()
+        val rawTarget = parts[1]
+        val path = rawTarget.substringBefore('?')
+
+        val headers = HashMap<String, String>()
+        for (i in 1 until lines.size) {
+            val line = lines[i]
+            if (line.isEmpty()) break
+            val colon = line.indexOf(':')
+            if (colon > 0) {
+                val name = line.substring(0, colon).trim().lowercase()
+                val value = line.substring(colon + 1).trim()
+                headers[name] = value
+            }
+        }
+
+        val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, MAX_BODY_BYTES) ?: 0
+        val bodyText = if (contentLength > 0) {
+            val bodyBytes = ByteArray(contentLength)
+            DataInputStream(inp).readFully(bodyBytes)
+            String(bodyBytes, StandardCharsets.UTF_8)
+        } else {
+            ""
+        }
+
+        return HttpRequest(method, path, headers, bodyText)
+    }
+
+    private fun writeJsonResponse(
+        out: OutputStream,
+        status: Int,
+        reason: String,
+        jsonBody: String,
+        extraHeaders: List<String> = emptyList()
+    ) {
+        writeResponse(
+            out = out,
+            status = status,
+            reason = reason,
+            contentType = "application/json; charset=utf-8",
+            body = jsonBody.toByteArray(StandardCharsets.UTF_8),
+            extraHeaders = extraHeaders
+        )
+    }
+
+    private fun writeResponse(
+        out: OutputStream,
+        status: Int,
+        reason: String,
+        contentType: String,
+        body: ByteArray,
+        extraHeaders: List<String> = emptyList()
+    ) {
+        val sb = StringBuilder()
+        sb.append("HTTP/1.1 ").append(status).append(' ').append(reason).append("\r\n")
+        sb.append("Content-Type: ").append(contentType).append("\r\n")
+        sb.append("Content-Length: ").append(body.size).append("\r\n")
+        sb.append("Connection: close\r\n")
+        for (h in extraHeaders) {
+            sb.append(h).append("\r\n")
+        }
+        sb.append("\r\n")
+        out.write(sb.toString().toByteArray(StandardCharsets.US_ASCII))
+        out.write(body)
+        out.flush()
+    }
+
+    private fun computeWsAccept(clientKey: String): String {
+        val digest = MessageDigest.getInstance("SHA-1")
+            .digest((clientKey + WS_MAGIC_GUID).toByteArray(StandardCharsets.US_ASCII))
+        return encodeBase64(digest)
+    }
+
+    private fun encodeBase64(bytes: ByteArray): String {
+        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        val out = StringBuilder(((bytes.size + 2) / 3) * 4)
+        var i = 0
+        while (i < bytes.size) {
+            val b0 = bytes[i].toInt() and 0xFF
+            val b1 = if (i + 1 < bytes.size) bytes[i + 1].toInt() and 0xFF else 0
+            val b2 = if (i + 2 < bytes.size) bytes[i + 2].toInt() and 0xFF else 0
+            val triplet = (b0 shl 16) or (b1 shl 8) or b2
+
+            out.append(alphabet[(triplet ushr 18) and 0x3F])
+            out.append(alphabet[(triplet ushr 12) and 0x3F])
+            out.append(if (i + 1 < bytes.size) alphabet[(triplet ushr 6) and 0x3F] else '=')
+            out.append(if (i + 2 < bytes.size) alphabet[triplet and 0x3F] else '=')
+            i += 3
+        }
+        return out.toString()
     }
 
     private enum class CommandOutcome { OK, BUSY, BAD }
@@ -390,106 +533,5 @@ class EmbeddedTlsServer(
             return CommandOutcome.BUSY
         }
         return if (dispatcher.dispatchCommand(json)) CommandOutcome.OK else CommandOutcome.BAD
-    }
-
-    private fun sendWsFrame(output: OutputStream, opcode: Int, payload: ByteArray) {
-        synchronized(output) {
-            output.write(0x80 or (opcode and 0x0F))
-            val len = payload.size
-            when {
-                len < 126 -> output.write(len)
-                len <= 65_535 -> {
-                    output.write(126)
-                    output.write((len ushr 8) and 0xFF)
-                    output.write(len and 0xFF)
-                }
-                else -> {
-                    output.write(127)
-                    for (shift in 56 downTo 0 step 8) {
-                        output.write(((len.toLong() ushr shift) and 0xFF).toInt())
-                    }
-                }
-            }
-            if (len > 0) output.write(payload)
-            output.flush()
-        }
-    }
-
-    private data class HttpRequest(
-        val method: String,
-        val path: String,
-        val headers: Map<String, String>,
-        val body: String
-    )
-
-    private fun readHttpRequest(input: BufferedInputStream): HttpRequest? {
-        val headerBytes = ByteArrayOutputStream()
-        var prev3 = 0
-        var prev2 = 0
-        var prev1 = 0
-        var total = 0
-        while (total < 16_384) {
-            val b = input.read()
-            if (b < 0) return null
-            headerBytes.write(b)
-            total++
-            if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) {
-                break
-            }
-            prev3 = prev2
-            prev2 = prev1
-            prev1 = b
-        }
-        val headerText = String(headerBytes.toByteArray(), StandardCharsets.US_ASCII)
-        val lines = headerText.split("\r\n").filter { it.isNotEmpty() }
-        if (lines.isEmpty()) return null
-
-        val parts = lines[0].split(" ")
-        if (parts.size < 2) return null
-        val method = parts[0].uppercase(Locale.US)
-        val rawPath = parts[1].substringBefore('?')
-
-        val headers = LinkedHashMap<String, String>()
-        for (i in 1 until lines.size) {
-            val colon = lines[i].indexOf(':')
-            if (colon > 0) {
-                val k = lines[i].substring(0, colon).trim().lowercase(Locale.US)
-                val v = lines[i].substring(colon + 1).trim()
-                headers[k] = v
-            }
-        }
-
-        val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 32_768) ?: 0
-        val body = if (contentLength > 0) {
-            val buf = ByteArray(contentLength)
-            DataInputStream(input).readFully(buf)
-            String(buf, StandardCharsets.UTF_8)
-        } else {
-            ""
-        }
-        return HttpRequest(method, rawPath, headers, body)
-    }
-
-    private fun writeHttpResponse(
-        output: OutputStream,
-        code: Int,
-        reason: String,
-        contentType: String,
-        body: String,
-        extraHeaders: List<String> = emptyList()
-    ) {
-        val bodyBytes = body.toByteArray(StandardCharsets.UTF_8)
-        val sb = StringBuilder()
-        sb.append("HTTP/1.1 ").append(code).append(' ').append(reason).append("\r\n")
-        sb.append("Content-Type: ").append(contentType).append("\r\n")
-        sb.append("Content-Length: ").append(bodyBytes.size).append("\r\n")
-        sb.append("Connection: close\r\n")
-        for (h in extraHeaders) {
-            sb.append(h).append("\r\n")
-        }
-        sb.append("\r\n")
-        output.write(sb.toString().toByteArray(StandardCharsets.US_ASCII))
-        output.write(bodyBytes)
-        output.flush()
     }
 }

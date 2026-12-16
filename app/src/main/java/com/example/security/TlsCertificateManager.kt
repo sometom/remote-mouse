@@ -30,6 +30,7 @@ import javax.net.ssl.SSLServerSocketFactory
 import javax.net.ssl.X509ExtendedKeyManager
 
 data class TlsMaterial(
+    val sslContext: SSLContext,
     val serverSocketFactory: SSLServerSocketFactory,
     val sha256ShortFingerprint: String,
     val sha256FullFingerprint: String,
@@ -104,6 +105,7 @@ object TlsCertificateManager {
         val shortFp = fullFp.split(":").take(8).joinToString(":")
 
         return TlsMaterial(
+            sslContext = sslContext,
             serverSocketFactory = sslContext.serverSocketFactory,
             sha256ShortFingerprint = shortFp,
             sha256FullFingerprint = fullFp,

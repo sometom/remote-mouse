@@ -70,7 +70,7 @@ android {
   }
 }
 
-// Unused cosmetic and heavy dependencies are omitted/commented out to keep APK size minimal.
+// Minimal dependencies only; embedded HTTPS/WSS server uses Android's built-in SSLServerSocket.
 dependencies {
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
