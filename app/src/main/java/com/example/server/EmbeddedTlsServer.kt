@@ -1,5 +1,6 @@
 package com.example.server
 
+import android.util.Log
 import com.example.security.ControllerSession
 import com.example.security.PinCheckResult
 import com.example.security.SecurityManager
@@ -221,8 +222,10 @@ class EmbeddedTlsServer(
                     writeJsonResponse(out, 404, "Not Found", """{"ok":false,"error":"not_found"}""")
                 }
             }
-        } catch (_: Exception) {
-            // Connection aborted or malformed
+        } catch (e: Exception) {
+            if (running.get()) {
+                Log.w("EmbeddedTlsServer", "Connection error: ${e.javaClass.simpleName}: ${e.message}")
+            }
         } finally {
             if (sessionIdForWs != null) {
                 sessionSockets[sessionIdForWs]?.remove(socket)

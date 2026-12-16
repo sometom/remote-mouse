@@ -25,6 +25,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import android.util.Log
+import javax.net.ssl.SSLEngine
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLServerSocketFactory
 import javax.net.ssl.X509ExtendedKeyManager
@@ -38,11 +40,12 @@ data class TlsMaterial(
 )
 
 object TlsCertificateManager {
+    private const val TAG = "TlsCertificateManager"
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-    private const val KEY_ALIAS = "simpleremotehost_ec_tls"
+    private const val KEY_ALIAS = "simpleremotehost_ec_tls_v2"
     private const val PREFS_NAME = "tls_cert_cache"
     private const val PREF_BOUND_IP = "bound_ip"
-    private const val PREF_CERT_B64 = "cert_der_b64"
+    private const val PREF_CERT_B64 = "cert_der_b64_v2"
 
     @Synchronized
     fun getOrCreateForIp(context: Context, wifiIp: String): TlsMaterial {
@@ -60,7 +63,7 @@ object TlsCertificateManager {
             if (entry != null) {
                 val decoded = Base64.decode(cachedCertB64, Base64.NO_WRAP)
                 val parsed = parseX509(decoded)
-                if (parsed != null && isCurrentlyValid(parsed)) {
+                if (parsed != null && isCurrentlyValid(parsed) && canSignTlsDigest(entry.privateKey)) {
                     privateKey = entry.privateKey
                     cert = parsed
                 }
@@ -71,14 +74,20 @@ object TlsCertificateManager {
             if (keyStore.containsAlias(KEY_ALIAS)) {
                 keyStore.deleteEntry(KEY_ALIAS)
             }
-            val keyPair = generateEcKeyPairInAndroidKeyStore()
+            val (keyPair, fromKeyStore) = generateEcKeyPairWithTlsSupport()
             val generatedCert = buildSelfSignedSanCert(
                 wifiIp = wifiIp,
                 keyPair = keyPair
             )
             prefs.edit()
                 .putString(PREF_BOUND_IP, wifiIp)
-                .putString(PREF_CERT_B64, Base64.encodeToString(generatedCert.encoded, Base64.NO_WRAP))
+                .apply {
+                    if (fromKeyStore) {
+                        putString(PREF_CERT_B64, Base64.encodeToString(generatedCert.encoded, Base64.NO_WRAP))
+                    } else {
+                        remove(PREF_CERT_B64)
+                    }
+                }
                 .apply()
             privateKey = keyPair.private
             cert = generatedCert
@@ -90,8 +99,12 @@ object TlsCertificateManager {
         val keyManager = object : X509ExtendedKeyManager() {
             override fun getClientAliases(keyType: String?, issuers: Array<out Principal>?): Array<String>? = null
             override fun chooseClientAlias(keyType: Array<out String>?, issuers: Array<out Principal>?, socket: Socket?): String? = null
-            override fun getServerAliases(keyType: String?, issuers: Array<out Principal>?): Array<String> = arrayOf(KEY_ALIAS)
-            override fun chooseServerAlias(keyType: String?, issuers: Array<out Principal>?, socket: Socket?): String = KEY_ALIAS
+            override fun getServerAliases(keyType: String?, issuers: Array<out Principal>?): Array<String>? =
+                if (isEcKeyType(keyType)) arrayOf(KEY_ALIAS) else null
+            override fun chooseServerAlias(keyType: String?, issuers: Array<out Principal>?, socket: Socket?): String? =
+                if (isEcKeyType(keyType)) KEY_ALIAS else null
+            override fun chooseEngineServerAlias(keyType: String?, issuers: Array<out Principal>?, engine: SSLEngine?): String? =
+                if (isEcKeyType(keyType)) KEY_ALIAS else null
             override fun getCertificateChain(alias: String?): Array<X509Certificate>? =
                 if (alias == KEY_ALIAS) arrayOf(finalCert) else null
             override fun getPrivateKey(alias: String?): PrivateKey? =
@@ -113,6 +126,36 @@ object TlsCertificateManager {
         )
     }
 
+    private fun isEcKeyType(keyType: String?): Boolean {
+        return keyType == null || keyType.startsWith("EC", ignoreCase = true)
+    }
+
+    private fun canSignTlsDigest(privateKey: PrivateKey): Boolean {
+        return try {
+            val digest = ByteArray(32)
+            Signature.getInstance("NONEwithECDSA").run {
+                initSign(privateKey)
+                update(digest)
+                sign()
+            }
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "TLS NONEwithECDSA probe failed for key: ${e.message}")
+            false
+        }
+    }
+
+    private fun generateEcKeyPairWithTlsSupport(): Pair<KeyPair, Boolean> {
+        val ksPair = runCatching { generateEcKeyPairInAndroidKeyStore() }.getOrNull()
+        if (ksPair != null && canSignTlsDigest(ksPair.private)) {
+            return ksPair to true
+        }
+        Log.w(TAG, "Falling back to software ECDSA P-256 keypair for TLS handshake compatibility")
+        val generator = KeyPairGenerator.getInstance("EC")
+        generator.initialize(ECGenParameterSpec("secp256r1"))
+        return generator.generateKeyPair() to false
+    }
+
     private fun generateEcKeyPairInAndroidKeyStore(): KeyPair {
         val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
         val spec = KeyGenParameterSpec.Builder(
@@ -120,7 +163,12 @@ object TlsCertificateManager {
             KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY
         )
             .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
-            .setDigests(KeyProperties.DIGEST_SHA256)
+            .setDigests(
+                KeyProperties.DIGEST_NONE,
+                KeyProperties.DIGEST_SHA256,
+                KeyProperties.DIGEST_SHA384,
+                KeyProperties.DIGEST_SHA512
+            )
             .build()
         generator.initialize(spec)
         return generator.generateKeyPair()
